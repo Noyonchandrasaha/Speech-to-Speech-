@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>AI Realtime Call (OpenAI)</title>
+  <style>
+    body{font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial;max-width:760px;margin:30px auto;padding:10px;}
+    button{padding:10px 14px;margin-right:8px;}
+    #status{margin-bottom:12px;color: #333;}
+    #transcript{white-space:pre-wrap;background:#fafafa;border:1px solid #eee;padding:12px;border-radius:6px;min-height:80px}
+  </style>
+</head>
+<body>
+  <h1>AI Realtime Call (OpenAI)</h1>
+  <div id="status">Status: <span id="statustxt">idle</span></div>
+
+  <button id="startBtn">Start Call</button>
+  <button id="hangBtn" disabled>Hang Up</button>
+  <div style="margin-top:12px;">
+    <audio id="remoteAudio" autoplay></audio>
+  </div>
+
+  <h3>Live Transcript</h3>
+  <div id="transcript"></div>
+
+<script>
+const startBtn = document.getElementById("startBtn");
+const hangBtn = document.getElementById("hangBtn");
+const statusTxt = document.getElementById("statustxt");
+const transcriptEl = document.getElementById("transcript");
+const remoteAudio = document.getElementById("remoteAudio");
+
+let pc = null;
+let localStream = null;
+let dataChannel = null;
+const model = "gpt-4o-realtime-preview-2024-12-17"; // keep consistent with backend
+
+function logStatus(s){
+  statusTxt.textContent = s;
+  console.log("[status]", s);
+}
+function appendTranscript(s){
+  transcriptEl.textContent += s;
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+}
+
+startBtn.addEventListener("click", startCall);
+hangBtn.addEventListener("click", hangup);
+
+async function startCall(){
+  startBtn.disabled = true;
+  logStatus("fetching ephemeral session...");
+  // 1) ask backend to create ephemeral session
+  const resp = await fetch("/session");
+  if(!resp.ok){
+    const text = await resp.text();
+    alert("Failed to get session: " + text);
+    startBtn.disabled = false;
+    return;
+  }
+  const session = await resp.json();
+  // session.client_secret.value is the ephemeral key
+  const clientSecret = session?.client_secret?.value;
+  if(!clientSecret){
+    alert("No client_secret returned from /session");
+    startBtn.disabled = false;
+    return;
+  }
+
+  logStatus("getting mic...");
+  // 2) get microphone
+  localStream = await navigator.mediaDevices.getUserMedia({ audio:true, video:false });
+
+  // 3) create PeerConnection and attach mic
+  pc = new RTCPeerConnection({
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+  });
+
+  // play remote audio
+  pc.ontrack = (ev) => {
+    console.log("ontrack", ev);
+    remoteAudio.srcObject = ev.streams[0];
+  };
+
+  // Optional: catch remote datachannel events if OpenAI sends events on a channel
+  pc.ondatachannel = (ev) => {
+    console.log("Got datachannel from remote:", ev.channel.label);
+    ev.channel.onmessage = handleDataChannelMessage;
+  };
+
+  // create a data channel so we can receive events (OpenAI will use this)
+  dataChannel = pc.createDataChannel("oai-events");
+  dataChannel.onopen = () => console.log("local data channel open");
+  dataChannel.onmessage = handleDataChannelMessage;
+
+  // add local audio track(s)
+  localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+  logStatus("creating SDP offer...");
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+
+  // 4) POST the offer.sdp to OpenAI Realtime endpoint using ephemeral key as Authorization
+  logStatus("sending SDP to OpenAI Realtime...");
+  const sdpResp = await fetch(`https://api.openai.com/v1/realtime?model=${model}`, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${clientSecret}`,
+      "Content-Type": "application/sdp"
+    },
+    body: offer.sdp
+  });
+
+  if(!sdpResp.ok){
+    const txt = await sdpResp.text();
+    alert("OpenAI SDP exchange failed: " + txt);
+    startBtn.disabled = false;
+    return;
+  }
+
+  const answerSDP = await sdpResp.text();
+  await pc.setRemoteDescription({ type: "answer", sdp: answerSDP });
+
+  // enable UI
+  hangBtn.disabled = false;
+  logStatus("call connected — speak now");
+}
+
+function handleDataChannelMessage(ev){
+  // OpenAI realtime sends JSON strings via datachannel (events)
+  try {
+    const data = JSON.parse(ev.data);
+    // handle interesting events
+    if(data.type === "response.audio_transcript.delta"){
+      appendTranscript(data.delta || "");
+    } else if(data.type === "response.text.delta"){
+      appendTranscript(data.delta || "");
+    } else if(data.type === "response.text.done"){
+      appendTranscript("\n\n[AI done] " + (data.text||"") + "\n\n");
+    } else {
+      // for debugging:
+      console.debug("datachannel event:", data);
+    }
+  } catch (e){
+    // not json — log raw
+    console.debug("datachannel raw:", ev.data);
+  }
+}
+
+function hangup(){
+  if(pc){
+    pc.getSenders().forEach(s => {
+      try { if(s.track) s.track.stop(); } catch(e){}
+    });
+    pc.close(); pc = null;
+  }
+  if(localStream){
+    localStream.getTracks().forEach(t => t.stop());
+    localStream = null;
+  }
+  dataChannel = null;
+  remoteAudio.srcObject = null;
+  hangBtn.disabled = true;
+  startBtn.disabled = false;
+  logStatus("idle");
+}
+</script>
+</body>
+</html>
+

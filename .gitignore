@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.pyc
+*.env
+venv/
+.env
+*.env.*
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Static/Build
+static_tts/
+ai_response.wav
+voice_assistant.log
+
+# Test
+*.pytest_cache/
+
+# Others
+*.bak
+*.swp
